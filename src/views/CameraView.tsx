@@ -33,6 +33,7 @@ import {
   WILD_FOOD_SAFETY_WARNING,
 } from '../store/mockDb';
 import { prepareImageForAiLens, PreparedImageData } from '../utils/imagePrep';
+import { classifyImageLocally } from '../utils/localVision';
 import {
   isSpeechSupported,
   pauseSpeaking,
@@ -86,9 +87,9 @@ function captureVideoFrame(video: HTMLVideoElement): PreparedImageData | null {
     return canvas.toDataURL('image/jpeg', quality);
   };
 
-  const previewDataUrl = renderResized(1024, 0.84);
+  const previewDataUrl = renderResized(640, 0.65);
   if (!previewDataUrl) return null;
-  const thumbnailDataUrl = renderResized(200, 0.72) || previewDataUrl;
+  const thumbnailDataUrl = renderResized(180, 0.6) || previewDataUrl;
   const base64 = previewDataUrl.includes(',')
     ? previewDataUrl.slice(previewDataUrl.indexOf(',') + 1)
     : previewDataUrl;
@@ -98,6 +99,29 @@ function captureVideoFrame(video: HTMLVideoElement): PreparedImageData | null {
     mimeType: 'image/jpeg',
     previewDataUrl,
     thumbnailDataUrl,
+  };
+}
+
+function normalizeImageInput(
+  input: PreparedImageData | string,
+  thumbnailOverride?: string
+): PreparedImageData {
+  if (typeof input !== 'string') {
+    return input;
+  }
+  const hasPrefix = input.startsWith('data:');
+  const previewDataUrl = hasPrefix ? input : `data:image/jpeg;base64,${input}`;
+  const mimeMatch = previewDataUrl.match(/^data:([^;]+);base64,/);
+  const mimeType = mimeMatch?.[1] || 'image/jpeg';
+  const base64 = previewDataUrl.includes(',')
+    ? previewDataUrl.slice(previewDataUrl.indexOf(',') + 1)
+    : previewDataUrl;
+
+  return {
+    base64,
+    mimeType,
+    previewDataUrl,
+    thumbnailDataUrl: thumbnailOverride || previewDataUrl,
   };
 }
 
@@ -166,16 +190,25 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
   const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestTimeoutRef = useRef<number | null>(null);
+  const activeRequestTokenRef = useRef(0);
 
   const [cameraStatus, setCameraStatus] = useState<CameraStreamStatus>('initializing');
   const [cameraHint, setCameraHint] = useState<string | null>(null);
   const [preparedImage, setPreparedImage] = useState<PreparedImageData | null>(null);
   const [historyPreviewUrl, setHistoryPreviewUrl] = useState<string | null>(null);
   const [question, setQuestion] = useState<string>('');
+  const questionRef = useRef(question);
+  questionRef.current = question;
+
+  const [isPreparingImage, setIsPreparingImage] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisStage, setAnalysisStage] = useState<'cloud' | 'local'>('cloud');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [activeResult, setActiveResult] = useState<AiLensLogRecord | null>(null);
+  const [localFallbackLogIds, setLocalFallbackLogIds] = useState<string[]>([]);
   const [isResultSheetOpen, setIsResultSheetOpen] = useState(false);
   const [lastReward, setLastReward] = useState<AiLensRewardOutcome | null>(null);
   const [speechState, setSpeechState] = useState<SpeechState>('idle');
@@ -278,6 +311,16 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
 
     return () => {
       mountedRef.current = false;
+      activeRequestTokenRef.current += 1;
+      if (requestTimeoutRef.current !== null) {
+        window.clearTimeout(requestTimeoutRef.current);
+        requestTimeoutRef.current = null;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort('unmount');
+        abortControllerRef.current = null;
+      }
+      inFlightRef.current = false;
       stopSpeaking();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
@@ -324,67 +367,18 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     }
   };
 
-  // 相簿選擇照片：載入取景框供確認或自訂提問後辨識
-  const handleGalleryFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setErrorMsg(null);
-    stopSpeaking();
-    setSpeechState('idle');
+  const runAiAnalysis = async (
+    targetImageInput: PreparedImageData | string,
+    thumbnailDataUrl?: string
+  ) => {
+    if (inFlightRef.current) return;
 
-    try {
-      const prepared = await prepareImageForAiLens(file);
-      setPreparedImage(prepared);
-      setHistoryPreviewUrl(null);
-      setActiveResult(null);
-      setIsResultSheetOpen(false);
-      setLastReward(null);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '照片載入失敗，請重新選擇一張照片。');
-    } finally {
-      // 清空 value 讓重複選擇同一張照片也能觸發 onChange
-      event.target.value = '';
+    const targetImage = normalizeImageInput(targetImageInput, thumbnailDataUrl);
+    if (!targetImage.base64 || targetImage.base64.length < 32) {
+      setErrorMsg('照片內容異常，請重新拍攝或選擇一張清楚的照片。');
+      return;
     }
-  };
 
-  // 原生相機雙保險：喚起手機內建相機拍照，返回後自動載入取景框並立刻執行 AI 辨識
-  const handleNativeCameraCapture = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setErrorMsg(null);
-    stopSpeaking();
-    setSpeechState('idle');
-
-    try {
-      const prepared = await prepareImageForAiLens(file);
-      setPreparedImage(prepared);
-      setHistoryPreviewUrl(null);
-      setActiveResult(null);
-      setIsResultSheetOpen(false);
-      setLastReward(null);
-      void runAnalysisWithImage(prepared);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '照片載入失敗，請重新拍攝或選擇一張照片。');
-    } finally {
-      event.target.value = '';
-    }
-  };
-
-  const handleRetakeOrClear = () => {
-    stopSpeaking();
-    setSpeechState('idle');
-    setPreparedImage(null);
-    setHistoryPreviewUrl(null);
-    setErrorMsg(null);
-    setActiveResult(null);
-    setIsResultSheetOpen(false);
-    setLastReward(null);
-    if (nativeCameraInputRef.current) nativeCameraInputRef.current.value = '';
-    if (galleryInputRef.current) galleryInputRef.current.value = '';
-  };
-
-  const runAnalysisWithImage = async (targetImage: PreparedImageData) => {
-    if (isAnalyzing || inFlightRef.current) return;
     setErrorMsg(null);
 
     // 1. 檢查並預扣每日掃描額度（達 30 次上限不呼叫 API）
@@ -396,8 +390,27 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
       return;
     }
 
+    const requestToken = ++activeRequestTokenRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    let didTimeout = false;
+    let slotSettled = false;
+
+    const safeRefundSlot = () => {
+      if (slotSettled) return;
+      slotSettled = true;
+      refundAiLensScanSlot(reservation.memberId, reservation.dateKey);
+    };
+
+    if (requestTimeoutRef.current !== null) {
+      window.clearTimeout(requestTimeoutRef.current);
+      requestTimeoutRef.current = null;
+    }
+
     inFlightRef.current = true;
     setIsAnalyzing(true);
+    setAnalysisStage('cloud');
     setLastReward(null);
     setIsResultSheetOpen(false);
     setShowQuestionModal(false);
@@ -405,7 +418,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
 
     // 2. 產生冪等鍵，並立即以語音降低等待體感
     const clientRequestId = generateClientRequestId();
-    const finalQuestion = question.trim() || DEFAULT_QUESTION;
+    const finalQuestion = questionRef.current.trim() || DEFAULT_QUESTION;
 
     speakZhTw('我看一下喔，馬上跟您說', {
       onStart: () => setSpeechState('speaking'),
@@ -414,45 +427,118 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     });
 
     try {
-      const response = await fetch('/api/ai-lens', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: targetImage.base64,
-          mimeType: targetImage.mimeType,
-          question: finalQuestion,
-          clientRequestId,
-        }),
-      });
+      let detectedItemName = '';
+      let riskCategory: AiLensRiskCategory = 'general';
+      let aiSummaryText = '';
+      let usedLocalFallback = false;
 
-      const data = await response.json().catch(() => ({}));
+      // 第一層：嘗試雲端 Gemini API（10 秒超時，不讓長輩久等）
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          requestTimeoutRef.current = window.setTimeout(() => {
+            didTimeout = true;
+            controller.abort('timeout');
+            reject(new Error('AI_LENS_TIMEOUT'));
+          }, 10000);
+        });
 
-      if (!response.ok) {
-        throw new Error(
-          typeof data?.error === 'string'
-            ? data.error
-            : '辨識時發生暫時性錯誤，本次額度已自動退還，請再試一次。'
+        const fetchAndParse = (async () => {
+          const response = await fetch('/api/ai-lens', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              imageBase64: targetImage.base64,
+              mimeType: targetImage.mimeType,
+              question: finalQuestion,
+              clientRequestId,
+            }),
+          });
+
+          const rawText = await response.text().catch(() => '');
+          let data: Record<string, unknown> = {};
+          if (rawText) {
+            try {
+              data = JSON.parse(rawText) as Record<string, unknown>;
+            } catch {
+              data = {};
+            }
+          }
+          return { response, data };
+        })();
+
+        const { response, data } = await Promise.race([fetchAndParse, timeoutPromise]);
+
+        if (requestTimeoutRef.current !== null) {
+          window.clearTimeout(requestTimeoutRef.current);
+          requestTimeoutRef.current = null;
+        }
+
+        // 若等待期間使用者已點擊「取消重拍」，退還額度並直接退出
+        if (!mountedRef.current || activeRequestTokenRef.current !== requestToken) {
+          safeRefundSlot();
+          return;
+        }
+
+        if (!response.ok) {
+          throw new Error(`HTTP_${response.status}`);
+        }
+
+        riskCategory =
+          data.riskCategory === 'medicine' ||
+          data.riskCategory === 'wild_food' ||
+          data.riskCategory === 'other_sensitive'
+            ? data.riskCategory
+            : 'general';
+
+        detectedItemName =
+          typeof data.detectedItemName === 'string' && data.detectedItemName.trim()
+            ? data.detectedItemName.trim()
+            : '生活中的小物品';
+
+        aiSummaryText = enforceAiLensSafetyText(
+          riskCategory,
+          typeof data.aiSummaryText === 'string' ? data.aiSummaryText : ''
         );
+      } catch (cloudErr) {
+        if (requestTimeoutRef.current !== null) {
+          window.clearTimeout(requestTimeoutRef.current);
+          requestTimeoutRef.current = null;
+        }
+
+        const cancelledByUser =
+          !mountedRef.current ||
+          activeRequestTokenRef.current !== requestToken ||
+          (controller.signal.aborted && controller.signal.reason === 'user_cancelled');
+
+        if (cancelledByUser) {
+          throw cloudErr;
+        }
+
+        // 第二層：只要後端 503/429/500/404 或超時/網路異常，立刻無縫切換至瀏覽器本機真實影像辨識（絕不跳紅字報錯）
+        console.info(
+          '[AiLens] Cloud unavailable or timed out, switching seamlessly to local vision:',
+          didTimeout ? '10s timeout' : cloudErr
+        );
+        if (mountedRef.current) {
+          setAnalysisStage('local');
+        }
+
+        const localResult = await classifyImageLocally(targetImage.previewDataUrl);
+
+        if (!mountedRef.current || activeRequestTokenRef.current !== requestToken) {
+          safeRefundSlot();
+          return;
+        }
+
+        detectedItemName = localResult.detectedItemName;
+        riskCategory = localResult.riskCategory;
+        aiSummaryText = enforceAiLensSafetyText(riskCategory, localResult.aiSummaryText);
+        usedLocalFallback = localResult.isLocalFallback;
       }
 
-      const riskCategory: AiLensRiskCategory =
-        data.riskCategory === 'medicine' ||
-        data.riskCategory === 'wild_food' ||
-        data.riskCategory === 'other_sensitive'
-          ? data.riskCategory
-          : 'general';
-
-      const detectedItemName =
-        typeof data.detectedItemName === 'string' && data.detectedItemName.trim()
-          ? data.detectedItemName.trim()
-          : '生活中的小物品';
-
-      const aiSummaryText = enforceAiLensSafetyText(
-        riskCategory,
-        typeof data.aiSummaryText === 'string' ? data.aiSummaryText : ''
-      );
-
       // 3. 寫入 mockDb（飼料掉落 + feed_transactions + ai_lens_logs + family_last_active_at）
+      slotSettled = true;
       const rewardOutcome = recordAiLensSuccess({
         clientRequestId,
         memberId: reservation.memberId,
@@ -464,6 +550,13 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
         thumbnailDataUrl: targetImage.thumbnailDataUrl,
       });
 
+      if (usedLocalFallback) {
+        setLocalFallbackLogIds((prev) =>
+          prev.includes(rewardOutcome.log.id) ? prev : [...prev, rewardOutcome.log.id]
+        );
+      }
+
+      setErrorMsg(null);
       setActiveResult(rewardOutcome.log);
       setLastReward(rewardOutcome);
       setIsResultSheetOpen(true);
@@ -471,23 +564,132 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
       // 4. 語音優先呈現：取得結果後自動以 zh-TW 朗讀
       readResultAloud(rewardOutcome.log);
     } catch (err) {
-      // 失敗時退還本次掃描額度
-      refundAiLensScanSlot(reservation.memberId, reservation.dateKey);
+      // 僅在使用者主動取消時退還額度並靜默返回取景畫面
+      safeRefundSlot();
       stopSpeaking();
       setSpeechState('idle');
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : '連線好像不太穩，這次不算額度，請再按一次試試看喔。'
-      );
+
+      const cancelledByUser =
+        activeRequestTokenRef.current !== requestToken ||
+        (controller.signal.aborted && controller.signal.reason === 'user_cancelled');
+
+      if (!cancelledByUser && mountedRef.current) {
+        setErrorMsg(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : '照片處理時發生異常，請再拍一次試試看喔。'
+        );
+      }
     } finally {
-      inFlightRef.current = false;
-      setIsAnalyzing(false);
+      if (requestTimeoutRef.current !== null) {
+        window.clearTimeout(requestTimeoutRef.current);
+        requestTimeoutRef.current = null;
+      }
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (activeRequestTokenRef.current === requestToken) {
+        inFlightRef.current = false;
+        setIsAnalyzing(false);
+        setAnalysisStage('cloud');
+      }
     }
   };
 
+  // 一鍵取消辨識／壓縮並回到取景畫面
+  const handleRetakeOrClear = () => {
+    activeRequestTokenRef.current += 1;
+    if (requestTimeoutRef.current !== null) {
+      window.clearTimeout(requestTimeoutRef.current);
+      requestTimeoutRef.current = null;
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort('user_cancelled');
+      abortControllerRef.current = null;
+    }
+    inFlightRef.current = false;
+    setIsPreparingImage(false);
+    setIsAnalyzing(false);
+    stopSpeaking();
+    setSpeechState('idle');
+    setPreparedImage(null);
+    setHistoryPreviewUrl(null);
+    setErrorMsg(null);
+    setActiveResult(null);
+    setIsResultSheetOpen(false);
+    setLastReward(null);
+    if (nativeCameraInputRef.current) nativeCameraInputRef.current.value = '';
+    if (galleryInputRef.current) galleryInputRef.current.value = '';
+
+    // 若手機切往原生相機後串流被系統中斷，返回取景時自動嘗試恢復即時鏡頭
+    if (
+      cameraStatus === 'live' &&
+      (!streamRef.current ||
+        streamRef.current.getTracks().every((track) => track.readyState === 'ended'))
+    ) {
+      void startLiveCamera();
+    }
+  };
+
+  // 共用輕量壓縮與直接帶參執行辨識（完全避免讀到舊 React 狀態閉包）
+  const processSelectedPhotoFile = async (file: File) => {
+    if (inFlightRef.current || isPreparingImage) return;
+
+    const prepToken = ++activeRequestTokenRef.current;
+    setErrorMsg(null);
+    stopSpeaking();
+    setSpeechState('idle');
+    setIsPreparingImage(true);
+
+    try {
+      const prepared = await prepareImageForAiLens(file);
+      if (!mountedRef.current || activeRequestTokenRef.current !== prepToken) {
+        return;
+      }
+
+      setPreparedImage(prepared);
+      setHistoryPreviewUrl(null);
+      setActiveResult(null);
+      setIsResultSheetOpen(false);
+      setLastReward(null);
+      setIsPreparingImage(false);
+
+      // 直接把壓縮好的 base64 Data URL 作為參數傳入，避免 stale state 閉包問題
+      void runAiAnalysis(prepared.previewDataUrl, prepared.thumbnailDataUrl);
+    } catch (err) {
+      if (mountedRef.current && activeRequestTokenRef.current === prepToken) {
+        setPreparedImage(null);
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : '照片壓縮處理失敗，請重新拍攝或換一張照片試試看。'
+        );
+      }
+    } finally {
+      if (mountedRef.current && activeRequestTokenRef.current === prepToken) {
+        setIsPreparingImage(false);
+      }
+    }
+  };
+
+  // 相簿選擇照片：壓縮後直接將 base64DataUrl 傳入辨識並清空 input value
+  const handleGalleryFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await processSelectedPhotoFile(file);
+  };
+
+  // 手機原生相機雙保險：拍照返回後壓縮為最大邊長 800px JPEG，直接帶參啟動 AI 辨識
+  const handleNativeCameraCapture = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    await processSelectedPhotoFile(file);
+  };
+
   const handleShutterPress = () => {
-    if (isAnalyzing || inFlightRef.current) return;
+    if (isPreparingImage || isAnalyzing || inFlightRef.current) return;
 
     if (isScanCapReached) {
       const capMessage = '今天探索得夠多了，明天再來吧';
@@ -496,19 +698,19 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
       return;
     }
 
-    // 情況 1：已有照片在取景框中 → 再次送出辨識
+    // 情況 1：已有照片在取景框中 → 直接將該照片 Data URL 傳入辨識
     if (preparedImage) {
-      void runAnalysisWithImage(preparedImage);
+      void runAiAnalysis(preparedImage.previewDataUrl, preparedImage.thumbnailDataUrl);
       return;
     }
 
-    // 情況 2：即時後鏡頭串流已連線 → 直接擷取當前 <video> 畫面送出辨識
+    // 情況 2：即時後鏡頭串流已連線 → 直接擷取當前 <video> 畫面並傳入辨識
     if (cameraStatus === 'live' && videoRef.current) {
       const captured = captureVideoFrame(videoRef.current);
       if (captured) {
         setPreparedImage(captured);
         setHistoryPreviewUrl(null);
-        void runAnalysisWithImage(captured);
+        void runAiAnalysis(captured.previewDataUrl, captured.thumbnailDataUrl);
         return;
       }
     }
@@ -537,6 +739,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     DAILY_AI_LENS_DROP_CAP - currentMemberDailyQuota.ai_lens_drop_count
   );
   const isScanCapReached = currentMemberDailyQuota.ai_lens_scan_count >= DAILY_AI_LENS_SCAN_CAP;
+  const isBusy = isPreparingImage || isAnalyzing;
   const activeRiskBanner = activeResult ? getRiskBannerInfo(activeResult.risk_category) : null;
   const hasCustomQuestion = question.trim().length > 0;
 
@@ -616,26 +819,30 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
         {/* 辨識中柔和暗化遮罩 */}
         <div
           className={`pointer-events-none absolute inset-0 transition-opacity duration-300 ${
-            isAnalyzing ? 'bg-[#140E0A]/38 opacity-100' : 'opacity-0'
+            isBusy ? 'bg-[#140E0A]/42 opacity-100' : 'opacity-0'
           }`}
         />
       </div>
 
       {/* ===== 2. 畫面中央：Google 智慧鏡頭 L 型對齊角框與掃描光暈 ===== */}
       {!isResultSheetOpen && (
-        <div className="pointer-events-none absolute inset-x-0 top-[14%] bottom-[29%] flex flex-col items-center justify-center px-8">
-          <div className="relative h-[min(56vw,290px)] w-[min(74vw,310px)] max-h-[300px]">
+        <div className="pointer-events-none absolute inset-x-0 top-[13%] bottom-[29%] flex flex-col items-center justify-center px-6">
+          <div
+            className={`relative w-[min(74vw,310px)] transition-all duration-300 ${
+              isBusy ? 'h-[min(50vw,250px)] max-h-[255px]' : 'h-[min(56vw,290px)] max-h-[300px]'
+            }`}
+          >
             {/* 柔和中心暖光暈 */}
             <div
               className={`absolute -inset-6 rounded-[44px] bg-[radial-gradient(circle,rgba(255,232,202,0.16)_0%,rgba(255,232,202,0)_72%)] transition-opacity duration-500 ${
-                isAnalyzing ? 'opacity-100' : 'opacity-65'
+                isBusy ? 'opacity-100' : 'opacity-65'
               }`}
             />
 
             {/* 4 個圓潤發光的白色／暖杏色 L 型角框 */}
             <div
               className={`relative h-full w-full ${
-                isAnalyzing ? '' : 'chumi-lens-reticle'
+                isBusy ? '' : 'chumi-lens-reticle'
               }`}
             >
               <span className="absolute left-0 top-0 h-11 w-11 rounded-tl-[26px] border-l-[4px] border-t-[4px] border-[#FFF5E8]/95 shadow-[0_0_16px_rgba(255,228,196,0.55)]" />
@@ -644,7 +851,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               <span className="absolute bottom-0 right-0 h-11 w-11 rounded-br-[26px] border-b-[4px] border-r-[4px] border-[#FFF5E8]/95 shadow-[0_0_16px_rgba(255,228,196,0.55)]" />
 
               {/* 辨識中：柔和光束與光點掃描特效 */}
-              {isAnalyzing && (
+              {isBusy && (
                 <div className="absolute inset-2 overflow-hidden rounded-[22px]">
                   <div className="chumi-lens-scan-beam h-16 w-full bg-gradient-to-b from-transparent via-[#FFE2C2]/45 to-transparent blur-[1px]" />
                   {SCAN_SPARKLES.map((dot, idx) => (
@@ -665,7 +872,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
             </div>
 
             {/* 即時相機尚未啟動時的中央互動引導（主動重試即時鏡頭 ＋ 原生相機／相簿雙保險） */}
-            {!displayPhotoUrl && cameraStatus !== 'live' && !isAnalyzing && (
+            {!displayPhotoUrl && cameraStatus !== 'live' && !isBusy && (
               <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center">
                 {cameraStatus === 'initializing' ? (
                   <div className="inline-flex items-center gap-2 rounded-full bg-[#1C1410]/65 px-4 py-2 text-[15px] font-medium text-[#FFF6EA] backdrop-blur-md ring-1 ring-white/25">
@@ -711,17 +918,34 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
             )}
           </div>
 
-          {/* 辨識中語音提示浮標 */}
+          {/* 辨識／處理中語音提示浮標 ＋ 明顯的「✕ 取消重拍」逃生按鈕 */}
           <AnimatePresence>
-            {isAnalyzing && (
+            {isBusy && (
               <motion.div
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
-                className="mt-5 inline-flex items-center gap-2.5 rounded-full bg-[#1C1410]/72 px-5 py-2.5 text-[17px] font-semibold text-[#FFF8EE] shadow-[0_10px_30px_rgba(0,0,0,0.35)] backdrop-blur-md ring-1 ring-[#FFE3C4]/30"
+                className="pointer-events-auto mt-4 flex flex-col items-center gap-2.5"
               >
-                <Loader2 className="h-5 w-5 animate-spin text-[#F5B07E]" />
-                <span>我看一下喔，馬上跟您說...</span>
+                <div className="inline-flex items-center gap-2.5 rounded-full bg-[#1C1410]/74 px-5 py-2.5 text-[16px] font-semibold text-[#FFF8EE] shadow-[0_10px_30px_rgba(0,0,0,0.35)] backdrop-blur-md ring-1 ring-[#FFE3C4]/30 whitespace-nowrap">
+                  <Loader2 className="h-5 w-5 animate-spin text-[#F5B07E]" />
+                  <span>
+                    {isPreparingImage
+                      ? '正在整理照片，馬上好...'
+                      : analysisStage === 'local'
+                        ? '正在為您快速辨識中...'
+                        : '我看一下喔，馬上跟您說...'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleRetakeOrClear}
+                  className="inline-flex min-h-[46px] items-center justify-center gap-1.5 rounded-full bg-[#1C1410]/76 px-6 py-2 text-[15px] font-bold text-[#FFFDF9] shadow-[0_8px_24px_rgba(0,0,0,0.36)] backdrop-blur-md ring-1 ring-white/42 transition-all hover:bg-[#1C1410]/90 active:scale-[0.96] whitespace-nowrap"
+                >
+                  <X className="h-4 w-4 text-[#FFD7B3]" />
+                  <span>取消重拍</span>
+                </button>
               </motion.div>
             )}
           </AnimatePresence>
@@ -749,7 +973,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
           </button>
 
           {/* 中央（僅在已選照或看紀錄圖且未展開抽屜時）：返回取景／重選 */}
-          {displayPhotoUrl && !isAnalyzing && !isResultSheetOpen && (
+          {displayPhotoUrl && !isBusy && !isResultSheetOpen && (
             <button
               type="button"
               onClick={handleRetakeOrClear}
@@ -816,15 +1040,15 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
-                className="pointer-events-auto flex max-w-sm items-center gap-2.5 rounded-2xl bg-[#3B1B12]/88 px-4 py-2.5 text-[15px] font-medium text-[#FFEAE0] shadow-lg backdrop-blur-md ring-1 ring-[#F29D7A]/40"
+                className="pointer-events-auto flex w-full max-w-sm items-start gap-2.5 rounded-2xl bg-[#3B1B12]/90 px-4 py-3 text-[14px] font-medium text-[#FFEAE0] shadow-lg backdrop-blur-md ring-1 ring-[#F29D7A]/40"
               >
-                <AlertTriangle className="h-4 w-4 shrink-0 text-[#F7A47E]" />
-                <span className="leading-snug">{errorMsg}</span>
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#F7A47E]" />
+                <span className="flex-1 break-words leading-snug">{errorMsg}</span>
                 <button
                   type="button"
                   onClick={() => setErrorMsg(null)}
                   aria-label="關閉提示"
-                  className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#FFD6C2] hover:bg-white/10"
+                  className="-mr-1 -mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#FFD6C2] hover:bg-white/10"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -889,7 +1113,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={isAnalyzing}
+                  disabled={isBusy}
                   onClick={() => galleryInputRef.current?.click()}
                   aria-label="從相簿選擇照片"
                   className="flex h-12 w-12 items-center justify-center rounded-full bg-[#FFFDF9]/18 text-[#FFF8EE] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/30 transition-all hover:bg-[#FFFDF9]/28 active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E]"
@@ -906,7 +1130,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
             <div className="flex flex-col items-center gap-1.5">
               <button
                 type="button"
-                disabled={isAnalyzing || isScanCapReached}
+                disabled={isBusy || isScanCapReached}
                 onClick={handleShutterPress}
                 aria-label={
                   preparedImage
@@ -918,7 +1142,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
                 className="group relative flex h-[76px] w-[76px] items-center justify-center rounded-full p-1.5 ring-[3.5px] ring-[#FFF4E6]/92 shadow-[0_0_32px_rgba(242,155,104,0.52),0_10px_28px_rgba(0,0,0,0.38)] transition-all hover:scale-[1.03] active:scale-[0.94] disabled:opacity-50 disabled:shadow-none focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#F5B07E]"
               >
                 <span className="flex h-full w-full items-center justify-center rounded-full bg-gradient-to-br from-[#F29263] via-[#D4653E] to-[#B64825] text-[#FFFDF9] shadow-[inset_0_2px_6px_rgba(255,244,230,0.4)]">
-                  {isAnalyzing ? (
+                  {isBusy ? (
                     <Loader2 className="h-8 w-8 animate-spin" />
                   ) : preparedImage || cameraStatus === 'live' ? (
                     <ScanSearch className="h-8 w-8" strokeWidth={2.2} />
@@ -928,13 +1152,15 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
                 </span>
               </button>
               <span className="text-[13px] font-bold tracking-wide text-[#FFF8EE] drop-shadow-[0_1px_4px_rgba(0,0,0,0.75)] whitespace-nowrap">
-                {isAnalyzing
-                  ? '辨識中'
-                  : preparedImage
-                    ? '辨識照片'
-                    : cameraStatus === 'live'
-                      ? '拍下辨識'
-                      : '拍照辨識'}
+                {isPreparingImage
+                  ? '整理照片中'
+                  : isAnalyzing
+                    ? '辨識中'
+                    : preparedImage
+                      ? '辨識照片'
+                      : cameraStatus === 'live'
+                        ? '拍下辨識'
+                        : '拍照辨識'}
               </span>
             </div>
 
@@ -943,7 +1169,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={isAnalyzing || isScanCapReached}
+                  disabled={isBusy || isScanCapReached}
                   onClick={() => nativeCameraInputRef.current?.click()}
                   aria-label="喚起手機原生相機拍照"
                   className="flex h-12 w-12 items-center justify-center rounded-full bg-[#FFFDF9]/20 text-[#FFF8EE] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/35 transition-all hover:bg-[#FFFDF9]/30 active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E]"
@@ -958,7 +1184,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={isAnalyzing}
+                  disabled={isBusy}
                   onClick={() => setShowQuestionModal(true)}
                   aria-label="自訂提問"
                   className={`relative flex h-12 w-12 items-center justify-center rounded-full shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-all active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E] ${
@@ -1015,9 +1241,16 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
                       <span aria-hidden="true" className="mx-1.5">·</span>
                       {getRiskLabel(activeResult.risk_category)}
                     </p>
-                    <h2 className="mt-0.5 text-[26px] font-bold leading-snug text-[#2C211B]">
-                      {activeResult.detected_item_name}
-                    </h2>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                      <h2 className="text-[26px] font-bold leading-snug text-[#2C211B]">
+                        {activeResult.detected_item_name}
+                      </h2>
+                      {localFallbackLogIds.includes(activeResult.id) && (
+                        <span className="inline-flex shrink-0 items-center rounded-md bg-[#EFE9E1] px-2 py-0.5 text-[11px] font-medium text-[#7B6E64]">
+                          本機快速辨識
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">

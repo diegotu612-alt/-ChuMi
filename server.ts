@@ -3,7 +3,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -100,7 +100,8 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
+  app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -134,12 +135,15 @@ async function startServer() {
             : mimeType.toLowerCase()
           : 'image/jpeg';
 
-      // Strip data URL prefix if present
-      const pureBase64 = imageBase64.includes(',')
-        ? imageBase64.slice(imageBase64.indexOf(',') + 1).trim()
-        : imageBase64.trim();
+      // 剝除 Data URL 前綴，只保留純 Base64 字串
+      const pureBase64 = (imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64).trim();
 
-      if (pureBase64.length > 9 * 1024 * 1024) {
+      if (!pureBase64 || pureBase64.length < 32) {
+        res.status(400).json({ error: '照片編碼格式無效，請重新拍攝或選擇一張照片。' });
+        return;
+      }
+
+      if (pureBase64.length > 14 * 1024 * 1024) {
         res.status(413).json({ error: '照片檔案太大了，請重新拍攝或選擇較小的照片。' });
         return;
       }
@@ -166,48 +170,83 @@ async function startServer() {
         '   - 若為 wild_food，不可保證可以食用，請溫和提醒先不要吃。',
       ].join('\n');
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: normalizedMime,
-                data: pureBase64,
+      const retryDelaysMs = [1500, 3000];
+      const isBusyOrRateLimited = (err: unknown): boolean => {
+        const status =
+          err && typeof err === 'object' && 'status' in err
+            ? Number((err as { status?: unknown }).status)
+            : NaN;
+        const msg = err instanceof Error ? err.message : String(err);
+        return (
+          status === 503 ||
+          status === 429 ||
+          msg.includes('503') ||
+          msg.includes('429') ||
+          msg.includes('UNAVAILABLE') ||
+          msg.includes('RESOURCE_EXHAUSTED')
+        );
+      };
+
+      let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+      let lastGenerateError: unknown = null;
+
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+        try {
+          response = await ai.models.generateContent({
+            model: 'gemini-3.8-flash',
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: normalizedMime,
+                    data: pureBase64,
+                  },
+                },
+                {
+                  text: `家人拍下這張照片並問：「${userQuestion}」。請依規定用繁體中文 JSON 回覆。`,
+                },
+              ],
+            },
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  detectedItemName: {
+                    type: Type.STRING,
+                    description: '辨識出的物品名稱（繁體中文）',
+                  },
+                  riskCategory: {
+                    type: Type.STRING,
+                    enum: ['general', 'medicine', 'wild_food', 'other_sensitive'],
+                    description: '物品安全風險分類',
+                  },
+                  aiSummaryText: {
+                    type: Type.STRING,
+                    description: '給長輩聽的簡短、溫暖、口語化繁體中文解說（約 60～100 字）',
+                  },
+                },
+                required: ['detectedItemName', 'riskCategory', 'aiSummaryText'],
               },
             },
-            {
-              text: `家人拍下這張照片並問：「${userQuestion}」。請依規定用繁體中文 JSON 回覆。`,
-            },
-          ],
-        },
-        config: {
-          systemInstruction,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.LOW,
-          },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              detectedItemName: {
-                type: Type.STRING,
-                description: '辨識出的物品名稱（繁體中文）',
-              },
-              riskCategory: {
-                type: Type.STRING,
-                enum: ['general', 'medicine', 'wild_food', 'other_sensitive'],
-                description: '物品安全風險分類',
-              },
-              aiSummaryText: {
-                type: Type.STRING,
-                description: '給長輩聽的簡短、溫暖、口語化繁體中文解說（約 60～100 字）',
-              },
-            },
-            required: ['detectedItemName', 'riskCategory', 'aiSummaryText'],
-          },
-        },
-      });
+          });
+          break;
+        } catch (err) {
+          lastGenerateError = err;
+          const canRetry = attempt < retryDelaysMs.length && isBusyOrRateLimited(err);
+          if (!canRetry) {
+            throw err;
+          }
+          const waitMs = retryDelaysMs[attempt];
+          console.warn(`[api/ai-lens] transient busy error, retrying in ${waitMs}ms (attempt ${attempt + 1}/${retryDelaysMs.length})`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      }
+
+      if (!response) {
+        throw lastGenerateError ?? new Error('UNAVAILABLE');
+      }
 
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
@@ -244,31 +283,55 @@ async function startServer() {
       res.json(payload);
     } catch (error: unknown) {
       const errMsg = error instanceof Error ? error.message : String(error);
+      const errStatus =
+        error && typeof error === 'object' && 'status' in error
+          ? Number((error as { status?: unknown }).status)
+          : NaN;
       console.error('[api/ai-lens] error:', errMsg);
 
       if (errMsg === 'MISSING_GEMINI_API_KEY') {
         res.status(500).json({
-          error: '尚未設定 Gemini API 金鑰，請在 Settings > Secrets 確認 GEMINI_API_KEY。',
+          error: '缺少 API Key：尚未設定 GEMINI_API_KEY，請在 Settings > Secrets 確認金鑰。',
         });
         return;
       }
 
-      if (errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) {
+      if (
+        errStatus === 503 ||
+        errMsg.includes('503') ||
+        errMsg.includes('UNAVAILABLE')
+      ) {
+        res.status(503).json({
+          code: 'MODEL_BUSY',
+          error: '現在問厝咪的人有點多，稍微等個幾秒再按一次『辨識照片』喔！',
+        });
+        return;
+      }
+
+      if (errStatus === 429 || errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) {
         res.status(429).json({
-          error: '目前詢問人數較多，請稍等幾秒鐘後再試一次喔。',
+          code: 'MODEL_BUSY',
+          error: '現在問厝咪的人有點多，稍微等個幾秒再按一次『辨識照片』喔！',
         });
         return;
       }
 
       if (errMsg.includes('403') || errMsg.includes('API_KEY_INVALID') || errMsg.includes('PERMISSION_DENIED')) {
         res.status(403).json({
-          error: 'Gemini API 金鑰權限驗證未通過，請在 Settings > Secrets 檢查金鑰設定。',
+          error: `Gemini API 金鑰權限驗證未通過（403）：${errMsg}`,
+        });
+        return;
+      }
+
+      if (errMsg.includes('404') || errMsg.includes('NOT_FOUND')) {
+        res.status(404).json({
+          error: `模型或端點不存在（404）：${errMsg}`,
         });
         return;
       }
 
       res.status(500).json({
-        error: '網路連線或影像辨識暫時不穩定，本次額度已自動退還，請再試一次。',
+        error: `辨識服務發生錯誤（500）：${errMsg}`,
       });
     }
   });

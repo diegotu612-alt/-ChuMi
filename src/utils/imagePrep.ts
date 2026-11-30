@@ -6,48 +6,84 @@ export interface PreparedImageData {
 }
 
 /**
- * 將手機拍下的高解析度照片縮放至適合多模態辨識的尺寸（最長邊 1024px）並產生輕量縮圖供歷史紀錄顯示。
+ * 輕量化手機高畫素照片壓縮：
+ * 改用 URL.createObjectURL(file) 載入圖片，在 canvas 上等比例縮放至最大邊長 640px，
+ * 輸出為 image/jpeg（品質 0.65，確保傳輸低於 80KB），並在結束或發生異常時立即呼叫 URL.revokeObjectURL() 釋放記憶體。
  */
 export async function prepareImageForAiLens(file: File): Promise<PreparedImageData> {
-  const originalDataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('無法讀取照片檔案'));
-    reader.readAsDataURL(file);
-  });
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    throw new Error('目前瀏覽器不支援照片讀取，請更換瀏覽器或重試一次。');
+  }
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('無法解析照片格式，請改用常見 JPG 或 PNG 照片'));
-    image.src = originalDataUrl;
-  });
+  const objectUrl = URL.createObjectURL(file);
 
-  const renderResized = (maxSide: number, quality: number): string => {
-    const { width, height } = img;
-    const scale = Math.min(1, maxSide / Math.max(width, height));
-    const targetW = Math.max(1, Math.round(width * scale));
-    const targetH = Math.max(1, Math.round(height * scale));
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      let settled = false;
 
-    const canvas = document.createElement('canvas');
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return originalDataUrl;
-    ctx.drawImage(img, 0, 0, targetW, targetH);
-    return canvas.toDataURL('image/jpeg', quality);
-  };
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('照片讀取逾時，請重新拍攝或改選較小的照片。'));
+      }, 15000);
 
-  const previewDataUrl = renderResized(1024, 0.84);
-  const thumbnailDataUrl = renderResized(200, 0.72);
-  const base64 = previewDataUrl.includes(',')
-    ? previewDataUrl.slice(previewDataUrl.indexOf(',') + 1)
-    : previewDataUrl;
+      image.onload = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(image);
+      };
 
-  return {
-    base64,
-    mimeType: 'image/jpeg',
-    previewDataUrl,
-    thumbnailDataUrl,
-  };
+      image.onerror = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(new Error('無法解析照片格式，請改用常見 JPG 或 PNG 照片。'));
+      };
+
+      image.src = objectUrl;
+    });
+
+    const naturalW = img.naturalWidth || img.width;
+    const naturalH = img.naturalHeight || img.height;
+    if (!naturalW || !naturalH) {
+      throw new Error('照片尺寸異常，請重新拍攝一張照片。');
+    }
+
+    const renderResized = (maxSide: number, quality: number): string => {
+      const scale = Math.min(1, maxSide / Math.max(naturalW, naturalH));
+      const targetW = Math.max(1, Math.round(naturalW * scale));
+      const targetH = Math.max(1, Math.round(naturalH * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('無法壓縮照片，請關閉部分分頁後再試一次。');
+      }
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      return canvas.toDataURL('image/jpeg', quality);
+    };
+
+    const previewDataUrl = renderResized(640, 0.65);
+    const thumbnailDataUrl = renderResized(180, 0.6);
+    const base64 = previewDataUrl.includes(',')
+      ? previewDataUrl.slice(previewDataUrl.indexOf(',') + 1)
+      : previewDataUrl;
+
+    if (!base64 || base64.length < 32) {
+      throw new Error('照片壓縮失敗，請重新拍攝一張清楚的照片。');
+    }
+
+    return {
+      base64,
+      mimeType: 'image/jpeg',
+      previewDataUrl,
+      thumbnailDataUrl,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
