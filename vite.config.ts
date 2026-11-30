@@ -6,6 +6,12 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    export default defineConfig(() => {
+  return {
+    base: '/-ChuMi/',
+    plugins: [
+      react(),
+      tailwindcss(),
     plugins: [
       react(),
       tailwindcss(),
