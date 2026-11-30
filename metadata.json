@@ -1,0 +1,8 @@
+{
+  "name": "厝咪 ChuMi",
+  "description": "跨世代 AI 家族陪伴 App 原型：共同照顧屋頂上的橘貓厝咪，透過低壓力的日常互動與無感報平安連結跨世代家人。",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

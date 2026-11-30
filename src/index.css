@@ -1,0 +1,365 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans TC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-cream: #FAF6F0;
+  --color-apricot: #F3E7D8;
+  --color-apricot-soft: #FBF8F3;
+  --color-terracotta: #D4653E;
+  --color-terracotta-dark: #B54F2C;
+  --color-terracotta-soft: #FCECE4;
+  --color-ink: #2C211B;
+  --color-ink-muted: #66554A;
+  --color-ink-subtle: #8C786B;
+  --color-brick: #B8543B;
+  --color-wood: #8D5B3E;
+  --color-sage: #4F7558;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-cream);
+    color: var(--color-ink);
+    font-size: 16px;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: var(--color-cream);
+    color: var(--color-ink);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ===== 厝咪開場歡迎頁（Welcome Splash）純 CSS Keyframes ===== */
+@keyframes chumiGlowBloom {
+  0% {
+    opacity: 0;
+    transform: scale(0.68);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes chumiRoofRise {
+  0% {
+    opacity: 0;
+    transform: translateY(24px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes chumiWindowLight {
+  0% {
+    opacity: 0.25;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+/* 橘貓沿左側屋頂一步步輕巧爬上屋脊（0.6s ~ 1.85s） */
+@keyframes chumiCatClimbPath {
+  0% {
+    opacity: 0;
+    transform: translate(-112px, 80px) rotate(-28deg) scale(0.92);
+  }
+  8% {
+    opacity: 1;
+    transform: translate(-102px, 72px) rotate(-26deg) scale(0.96);
+  }
+  26% {
+    opacity: 1;
+    transform: translate(-80px, 44px) rotate(-24deg) scale(1);
+  }
+  38% {
+    opacity: 1;
+    transform: translate(-66px, 42px) rotate(-23deg) scale(1);
+  }
+  58% {
+    opacity: 1;
+    transform: translate(-42px, 14px) rotate(-18deg) scale(1.02);
+  }
+  72% {
+    opacity: 1;
+    transform: translate(-24px, 12px) rotate(-14deg) scale(1);
+  }
+  88% {
+    opacity: 1;
+    transform: translate(-4px, -8px) rotate(-4deg) scale(1.03);
+  }
+  96% {
+    opacity: 1;
+    transform: translate(0px, 1px) rotate(0deg) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(0px, 0px) rotate(0deg) scale(1);
+  }
+}
+
+/* 爬行時小腳步輕微彈跳 */
+@keyframes chumiPawStep {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+/* 橘貓在屋頂中央安穩趴下定格成經典 Logo 姿態 */
+@keyframes chumiCatSettleIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96, 1.05);
+  }
+  45% {
+    opacity: 1;
+    transform: translateY(2px) scale(1.04, 0.93);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1, 1);
+  }
+}
+
+/* 趴下後尾巴輕輕擺動 */
+@keyframes chumiTailSway {
+  0%, 100% {
+    transform: rotate(-5deg);
+  }
+  50% {
+    transform: rotate(9deg);
+  }
+}
+
+/* 趴下後偶爾溫柔眨眼 */
+@keyframes chumiEyeBlink {
+  0%, 42%, 48%, 88%, 94%, 100% {
+    transform: scaleY(1);
+  }
+  45%, 91% {
+    transform: scaleY(0.12);
+  }
+}
+
+/* 煙囪飄出柔和暖意小光點 */
+@keyframes chumiChimneyPuff {
+  0% {
+    opacity: 0;
+    transform: translate(0, 6px) scale(0.7);
+  }
+  30% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(8px, -22px) scale(1.25);
+  }
+}
+
+@keyframes chumiFadeUp {
+  0% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.chumi-anim-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chumiGlowBloom 0.75s cubic-bezier(0.16, 1, 0.3, 1) 0s both;
+}
+
+.chumi-anim-roof {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: chumiRoofRise 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.06s both;
+}
+
+.chumi-anim-window {
+  animation: chumiWindowLight 0.7s ease-out 0.35s both;
+}
+
+.chumi-anim-cat-climb {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chumiCatClimbPath 1.28s cubic-bezier(0.32, 0.08, 0.24, 1) 0.6s both;
+}
+
+.chumi-anim-paw-a {
+  animation: chumiPawStep 0.28s ease-in-out 0.65s 4;
+}
+
+.chumi-anim-paw-b {
+  animation: chumiPawStep 0.28s ease-in-out 0.79s 4;
+}
+
+.chumi-anim-cat-rest {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: chumiCatSettleIn 0.34s cubic-bezier(0.22, 1, 0.36, 1) 1.78s both;
+}
+
+.chumi-anim-tail {
+  transform-box: fill-box;
+  transform-origin: 18% 82%;
+  animation: chumiTailSway 3.1s ease-in-out 2.05s infinite;
+}
+
+.chumi-anim-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chumiEyeBlink 4.6s ease-in-out 2.3s infinite;
+}
+
+.chumi-anim-puff-1 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chumiChimneyPuff 3.2s ease-out 1.2s infinite;
+}
+
+.chumi-anim-puff-2 {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chumiChimneyPuff 3.2s ease-out 2.7s infinite;
+}
+
+.chumi-anim-title {
+  animation: chumiFadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) 2.02s both;
+}
+
+.chumi-anim-subtitle {
+  animation: chumiFadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) 2.24s both;
+}
+
+.chumi-anim-cta {
+  animation: chumiFadeUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) 2.52s both;
+}
+
+/* ===== 全螢幕老厝主畫面與屋內佈置微動畫 ===== */
+@keyframes chumiDoorGlow {
+  0%, 100% {
+    opacity: 0.48;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 0.92;
+    transform: scale(1.04);
+  }
+}
+
+@keyframes chumiFloatGentle {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes chumiSteamRise {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  40% {
+    opacity: 0.7;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+}
+
+.chumi-door-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chumiDoorGlow 2.8s ease-in-out infinite;
+}
+
+.chumi-float-gentle {
+  animation: chumiFloatGentle 3.2s ease-in-out infinite;
+}
+
+.chumi-steam-rise {
+  animation: chumiSteamRise 3s ease-in-out infinite;
+}
+
+/* ===== AI 智慧鏡頭全螢幕取景與掃描光暈動畫 ===== */
+@keyframes chumiLensReticlePulse {
+  0%, 100% {
+    opacity: 0.84;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.018);
+  }
+}
+
+@keyframes chumiLensScanBeam {
+  0% {
+    opacity: 0;
+    transform: translateY(-100%);
+  }
+  15% {
+    opacity: 0.9;
+  }
+  85% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(340%);
+  }
+}
+
+@keyframes chumiLensSparkle {
+  0%, 100% {
+    opacity: 0.15;
+    transform: scale(0.65);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.25);
+  }
+}
+
+.chumi-lens-reticle {
+  animation: chumiLensReticlePulse 3.4s ease-in-out infinite;
+}
+
+.chumi-lens-scan-beam {
+  animation: chumiLensScanBeam 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.chumi-lens-sparkle {
+  animation: chumiLensSparkle 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
