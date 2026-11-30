@@ -163,11 +163,12 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const inFlightRef = useRef(false);
 
   const [cameraStatus, setCameraStatus] = useState<CameraStreamStatus>('initializing');
+  const [cameraHint, setCameraHint] = useState<string | null>(null);
   const [preparedImage, setPreparedImage] = useState<PreparedImageData | null>(null);
   const [historyPreviewUrl, setHistoryPreviewUrl] = useState<string | null>(null);
   const [question, setQuestion] = useState<string>('');
@@ -187,36 +188,87 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
 
   const mountedRef = useRef(true);
 
-  // 啟動後鏡頭即時取景（失敗或無權限時溫柔退回模擬取景畫面，不跳生硬報錯框）
+  // 啟動即時鏡頭串流：先以較寬鬆的後鏡頭參數請求，失敗時自動降級嘗試 { video: true, audio: false }
   const startLiveCamera = useCallback(async () => {
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== 'function'
     ) {
-      if (mountedRef.current) setCameraStatus('fallback');
+      if (mountedRef.current) {
+        setCameraStatus('fallback');
+        setCameraHint('此瀏覽器或預覽環境不支援即時串流，請點下方「手機拍照」或「相簿」');
+      }
       return;
     }
 
+    if (mountedRef.current) {
+      setCameraStatus('initializing');
+      setCameraHint(null);
+    }
+
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+
+    let stream: MediaStream | null = null;
+    let lastError: unknown = null;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
         audio: false,
       });
-      if (!mountedRef.current) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
-      streamRef.current = stream;
-      setCameraStatus('live');
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        void videoRef.current.play().catch(() => {
-          // 自動播放若受限時交由 playsInline 處理
+    } catch (primaryErr) {
+      lastError = primaryErr;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: false,
         });
+      } catch (fallbackErr) {
+        lastError = fallbackErr;
       }
-    } catch {
-      if (mountedRef.current) setCameraStatus('fallback');
+    }
+
+    if (!mountedRef.current) {
+      if (stream) {
+        stream.getTracks().forEach((track) => track.stop());
+      }
+      return;
+    }
+
+    if (!stream) {
+      setCameraStatus('fallback');
+      const errName =
+        lastError && typeof lastError === 'object' && 'name' in lastError
+          ? String((lastError as { name: string }).name)
+          : '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setCameraHint('尚未允許相機權限，可點上方重試或直接用手機拍照');
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setCameraHint('偵測不到即時鏡頭，請直接點「手機拍照」或從相簿選照');
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setCameraHint('鏡頭可能被其他程式佔用，可點上方重試或改用手機拍照');
+      } else {
+        setCameraHint('目前環境不支援即時預覽，請點「手機拍照」或從相簿選照');
+      }
+      return;
+    }
+
+    streamRef.current = stream;
+    setCameraHint(null);
+    setCameraStatus('live');
+
+    if (videoRef.current) {
+      const videoEl = videoRef.current;
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.srcObject = stream;
+      void videoEl.play().catch(() => {
+        // 手機瀏覽器若延遲播放，由 autoPlay + playsInline + muted 接手
+      });
     }
   }, []);
 
@@ -234,15 +286,18 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     };
   }, [startLiveCamera]);
 
-  // 當清除已選照片返回即時相機時，重新掛載串流到 video 元素
+  // 當清除已選照片返回即時相機時，確保視訊串流持續播放
   const displayPhotoUrl = preparedImage?.previewDataUrl ?? historyPreviewUrl;
 
   useEffect(() => {
     if (!displayPhotoUrl && cameraStatus === 'live' && videoRef.current && streamRef.current) {
-      if (videoRef.current.srcObject !== streamRef.current) {
-        videoRef.current.srcObject = streamRef.current;
+      const videoEl = videoRef.current;
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      if (videoEl.srcObject !== streamRef.current) {
+        videoEl.srcObject = streamRef.current;
       }
-      void videoRef.current.play().catch(() => {});
+      void videoEl.play().catch(() => {});
     }
   }, [displayPhotoUrl, cameraStatus]);
 
@@ -269,7 +324,8 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     }
   };
 
-  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+  // 相簿選擇照片：載入取景框供確認或自訂提問後辨識
+  const handleGalleryFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
     setErrorMsg(null);
@@ -291,6 +347,29 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     }
   };
 
+  // 原生相機雙保險：喚起手機內建相機拍照，返回後自動載入取景框並立刻執行 AI 辨識
+  const handleNativeCameraCapture = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setErrorMsg(null);
+    stopSpeaking();
+    setSpeechState('idle');
+
+    try {
+      const prepared = await prepareImageForAiLens(file);
+      setPreparedImage(prepared);
+      setHistoryPreviewUrl(null);
+      setActiveResult(null);
+      setIsResultSheetOpen(false);
+      setLastReward(null);
+      void runAnalysisWithImage(prepared);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '照片載入失敗，請重新拍攝或選擇一張照片。');
+    } finally {
+      event.target.value = '';
+    }
+  };
+
   const handleRetakeOrClear = () => {
     stopSpeaking();
     setSpeechState('idle');
@@ -300,7 +379,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
     setActiveResult(null);
     setIsResultSheetOpen(false);
     setLastReward(null);
-    if (cameraInputRef.current) cameraInputRef.current.value = '';
+    if (nativeCameraInputRef.current) nativeCameraInputRef.current.value = '';
     if (galleryInputRef.current) galleryInputRef.current.value = '';
   };
 
@@ -417,13 +496,13 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
       return;
     }
 
-    // 情況 1：已選定照片 → 直接送出辨識
+    // 情況 1：已有照片在取景框中 → 再次送出辨識
     if (preparedImage) {
       void runAnalysisWithImage(preparedImage);
       return;
     }
 
-    // 情況 2：即時後鏡頭串流中 → 直接擷取當前取景畫面並送出辨識
+    // 情況 2：即時後鏡頭串流已連線 → 直接擷取當前 <video> 畫面送出辨識
     if (cameraStatus === 'live' && videoRef.current) {
       const captured = captureVideoFrame(videoRef.current);
       if (captured) {
@@ -434,8 +513,8 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
       }
     }
 
-    // 情況 3：模擬取景模式且尚未選照 → 引導開啟系統相機拍照
-    cameraInputRef.current?.click();
+    // 情況 3：沒有即時串流且尚未選照 → 喚起手機原生相機 App 拍照
+    nativeCameraInputRef.current?.click();
   };
 
   const handleOpenHistoryLog = (log: AiLensLogRecord) => {
@@ -463,25 +542,38 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#17120F] text-[#FFFDF9] select-none">
-      {/* 隱藏的系統相機與相簿選擇器 */}
+      {/* 隱藏的手機原生相機（capture="environment"）與相簿選擇器（不加 capture） */}
       <input
-        ref={cameraInputRef}
+        ref={nativeCameraInputRef}
         type="file"
         accept="image/*"
         capture="environment"
-        onChange={handleFileChange}
+        onChange={handleNativeCameraCapture}
         className="hidden"
       />
       <input
         ref={galleryInputRef}
         type="file"
         accept="image/*"
-        onChange={handleFileChange}
+        onChange={handleGalleryFileChange}
         className="hidden"
       />
 
       {/* ===== 1. 全螢幕取景畫布（即時相機 / 已選照片 / 柔和模擬取景） ===== */}
       <div className="absolute inset-0">
+        {/* 保持 video 元素常駐掛載並具備 autoPlay playsInline muted，確保手機瀏覽器立即播放串流 */}
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted
+          className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-300 ${
+            cameraStatus === 'live' && !displayPhotoUrl
+              ? 'opacity-100'
+              : 'pointer-events-none opacity-0'
+          }`}
+        />
+
         {displayPhotoUrl ? (
           <>
             {/* 背景微模糊鋪底，確保各種比例照片都能滿版無黑邊 */}
@@ -501,15 +593,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               }`}
             />
           </>
-        ) : cameraStatus === 'live' ? (
-          <video
-            ref={videoRef}
-            autoPlay
-            playsInline
-            muted
-            className="h-full w-full object-cover"
-          />
-        ) : (
+        ) : cameraStatus !== 'live' ? (
           /* 柔和微暗模擬取景背景（無生硬報錯框） */
           <div className="relative h-full w-full bg-[radial-gradient(circle_at_50%_38%,#342821_0%,#1D1612_58%,#120E0B_100%)]">
             {/* 極淡取景參考九宮格微光 */}
@@ -527,7 +611,7 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               className="pointer-events-none absolute left-1/2 top-[40%] h-[340px] w-[340px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#E8A06E]/12 blur-3xl"
             />
           </div>
-        )}
+        ) : null}
 
         {/* 辨識中柔和暗化遮罩 */}
         <div
@@ -580,30 +664,49 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
               )}
             </div>
 
-            {/* 模擬取景引導（僅在未授權/不支援相機且尚未選照時顯示於框內） */}
-            {!displayPhotoUrl && cameraStatus === 'fallback' && !isAnalyzing && (
-              <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3.5 px-4 text-center">
-                <p className="text-[17px] font-semibold tracking-wide text-[#FFF6EA]/92 drop-shadow-[0_2px_10px_rgba(0,0,0,0.55)]">
-                  把想問的物品放進框框裡
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => galleryInputRef.current?.click()}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#FFFDF9]/18 px-4 py-2 text-[15px] font-semibold text-[#FFF8EE] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/30 transition-all hover:bg-[#FFFDF9]/28 active:scale-[0.97] whitespace-nowrap"
-                  >
-                    <ImagePlus className="h-4 w-4 text-[#FFD7B3]" />
-                    <span>從相簿選照片</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => cameraInputRef.current?.click()}
-                    className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#D4653E]/85 px-4 py-2 text-[15px] font-semibold text-[#FFFDF9] shadow-[0_8px_24px_rgba(181,79,44,0.38)] backdrop-blur-md ring-1 ring-[#FFD4B8]/40 transition-all hover:bg-[#D4653E] active:scale-[0.97] whitespace-nowrap"
-                  >
-                    <Camera className="h-4 w-4" />
-                    <span>系統相機拍照</span>
-                  </button>
-                </div>
+            {/* 即時相機尚未啟動時的中央互動引導（主動重試即時鏡頭 ＋ 原生相機／相簿雙保險） */}
+            {!displayPhotoUrl && cameraStatus !== 'live' && !isAnalyzing && (
+              <div className="pointer-events-auto absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center">
+                {cameraStatus === 'initializing' ? (
+                  <div className="inline-flex items-center gap-2 rounded-full bg-[#1C1410]/65 px-4 py-2 text-[15px] font-medium text-[#FFF6EA] backdrop-blur-md ring-1 ring-white/25">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#F5B07E]" />
+                    <span>正在連接相機鏡頭...</span>
+                  </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void startLiveCamera()}
+                      className="inline-flex min-h-[50px] items-center justify-center gap-2 rounded-full bg-[#FFFDF9]/24 px-5 py-2.5 text-[16px] font-bold text-[#FFFDF9] shadow-[0_10px_28px_rgba(0,0,0,0.34)] backdrop-blur-md ring-1 ring-white/45 transition-all hover:bg-[#FFFDF9]/34 active:scale-[0.97] whitespace-nowrap"
+                    >
+                      <Camera className="h-5 w-5 text-[#FFD9B5]" />
+                      <span>開啟即時鏡頭</span>
+                    </button>
+
+                    <p className="max-w-[260px] text-[13px] font-medium leading-snug text-[#FFEAD6]/85 drop-shadow-[0_2px_8px_rgba(0,0,0,0.75)]">
+                      {cameraHint ?? '把想問的物品放進框框裡，也可直接點下方拍照'}
+                    </p>
+
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => nativeCameraInputRef.current?.click()}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-[#D4653E]/90 px-4 py-2 text-[14px] font-bold text-[#FFFDF9] shadow-[0_8px_22px_rgba(181,79,44,0.38)] backdrop-blur-md ring-1 ring-[#FFD4B8]/40 transition-all hover:bg-[#D4653E] active:scale-[0.97] whitespace-nowrap"
+                      >
+                        <Camera className="h-4 w-4" />
+                        <span>手機拍照</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => galleryInputRef.current?.click()}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-[#FFFDF9]/16 px-4 py-2 text-[14px] font-semibold text-[#FFF8EE] shadow-[0_8px_22px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/30 transition-all hover:bg-[#FFFDF9]/26 active:scale-[0.97] whitespace-nowrap"
+                      >
+                        <ImagePlus className="h-4 w-4 text-[#FFD7B3]" />
+                        <span>選照片</span>
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -779,25 +882,27 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
             )}
           </AnimatePresence>
 
-          {/* 3 顆極簡圓形懸浮操作鈕：左相簿、中快門、右自訂提問 */}
-          <div className="pointer-events-auto grid w-full max-w-[300px] grid-cols-3 items-center justify-items-center">
-            {/* 左：相簿選照 */}
-            <div className="flex flex-col items-center gap-1.5">
-              <button
-                type="button"
-                disabled={isAnalyzing}
-                onClick={() => galleryInputRef.current?.click()}
-                aria-label="從相簿選擇照片"
-                className="flex h-14 w-14 items-center justify-center rounded-full bg-[#FFFDF9]/18 text-[#FFF8EE] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/30 transition-all hover:bg-[#FFFDF9]/28 active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E]"
-              >
-                <ImagePlus className="h-6 w-6" />
-              </button>
-              <span className="text-[13px] font-medium text-[#FFF4E8]/90 drop-shadow-[0_1px_4px_rgba(0,0,0,0.7)] whitespace-nowrap">
-                相簿
-              </span>
+          {/* 懸浮操作列：左相簿、正中央智慧大快門、右側緊鄰「手機拍照」小鈕與自訂提問 */}
+          <div className="pointer-events-auto grid w-full max-w-[360px] grid-cols-[1fr_auto_1fr] items-end">
+            {/* 左區：相簿選照 */}
+            <div className="flex items-end justify-end pr-3.5 sm:pr-5">
+              <div className="flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => galleryInputRef.current?.click()}
+                  aria-label="從相簿選擇照片"
+                  className="flex h-12 w-12 items-center justify-center rounded-full bg-[#FFFDF9]/18 text-[#FFF8EE] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/30 transition-all hover:bg-[#FFFDF9]/28 active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E]"
+                >
+                  <ImagePlus className="h-5 w-5" />
+                </button>
+                <span className="text-[12px] font-medium text-[#FFF4E8]/90 drop-shadow-[0_1px_4px_rgba(0,0,0,0.7)] whitespace-nowrap">
+                  相簿
+                </span>
+              </div>
             </div>
 
-            {/* 中：大尺寸發光圓形「智慧辨識快門鈕」 */}
+            {/* 中央：正中對齊智慧大快門鈕 */}
             <div className="flex flex-col items-center gap-1.5">
               <button
                 type="button"
@@ -808,9 +913,9 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
                     ? '辨識這張照片'
                     : cameraStatus === 'live'
                       ? '拍下並智慧辨識'
-                      : '開啟相機拍照'
+                      : '開啟手機原生相機拍照'
                 }
-                className="group relative flex h-[78px] w-[78px] items-center justify-center rounded-full p-1.5 ring-[3.5px] ring-[#FFF4E6]/92 shadow-[0_0_32px_rgba(242,155,104,0.52),0_10px_28px_rgba(0,0,0,0.38)] transition-all hover:scale-[1.03] active:scale-[0.94] disabled:opacity-50 disabled:shadow-none focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#F5B07E]"
+                className="group relative flex h-[76px] w-[76px] items-center justify-center rounded-full p-1.5 ring-[3.5px] ring-[#FFF4E6]/92 shadow-[0_0_32px_rgba(242,155,104,0.52),0_10px_28px_rgba(0,0,0,0.38)] transition-all hover:scale-[1.03] active:scale-[0.94] disabled:opacity-50 disabled:shadow-none focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-[#F5B07E]"
               >
                 <span className="flex h-full w-full items-center justify-center rounded-full bg-gradient-to-br from-[#F29263] via-[#D4653E] to-[#B64825] text-[#FFFDF9] shadow-[inset_0_2px_6px_rgba(255,244,230,0.4)]">
                   {isAnalyzing ? (
@@ -829,28 +934,45 @@ export function CameraView({ onOpenMenu }: CameraViewProps) {
                     ? '辨識照片'
                     : cameraStatus === 'live'
                       ? '拍下辨識'
-                      : '開啟相機'}
+                      : '拍照辨識'}
               </span>
             </div>
 
-            {/* 右：自訂提問 */}
-            <div className="flex flex-col items-center gap-1.5">
-              <button
-                type="button"
-                disabled={isAnalyzing}
-                onClick={() => setShowQuestionModal(true)}
-                aria-label="自訂提問"
-                className={`relative flex h-14 w-14 items-center justify-center rounded-full shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-all active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E] ${
-                  hasCustomQuestion
-                    ? 'bg-[#D4653E]/85 text-[#FFFDF9] ring-1 ring-[#FFD4B8]/60 hover:bg-[#D4653E]'
-                    : 'bg-[#FFFDF9]/18 text-[#FFF8EE] ring-1 ring-white/30 hover:bg-[#FFFDF9]/28'
-                }`}
-              >
-                <MessageSquareText className="h-6 w-6" />
-              </button>
-              <span className="text-[13px] font-medium text-[#FFF4E8]/90 drop-shadow-[0_1px_4px_rgba(0,0,0,0.7)] whitespace-nowrap">
-                自訂提問
-              </span>
+            {/* 右區：緊鄰快門旁的「手機拍照」雙保險小按鈕 ＋ 自訂提問 */}
+            <div className="flex items-end justify-start gap-2.5 pl-2.5 sm:gap-3.5 sm:pl-4">
+              <div className="flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isAnalyzing || isScanCapReached}
+                  onClick={() => nativeCameraInputRef.current?.click()}
+                  aria-label="喚起手機原生相機拍照"
+                  className="flex h-12 w-12 items-center justify-center rounded-full bg-[#FFFDF9]/20 text-[#FFF8EE] shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md ring-1 ring-white/35 transition-all hover:bg-[#FFFDF9]/30 active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E]"
+                >
+                  <Camera className="h-5 w-5 text-[#FFD7B3]" />
+                </button>
+                <span className="text-[12px] font-medium text-[#FFF4E8]/90 drop-shadow-[0_1px_4px_rgba(0,0,0,0.7)] whitespace-nowrap">
+                  手機拍照
+                </span>
+              </div>
+
+              <div className="flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={isAnalyzing}
+                  onClick={() => setShowQuestionModal(true)}
+                  aria-label="自訂提問"
+                  className={`relative flex h-12 w-12 items-center justify-center rounded-full shadow-[0_8px_24px_rgba(0,0,0,0.28)] backdrop-blur-md transition-all active:scale-[0.94] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F5B07E] ${
+                    hasCustomQuestion
+                      ? 'bg-[#D4653E]/85 text-[#FFFDF9] ring-1 ring-[#FFD4B8]/60 hover:bg-[#D4653E]'
+                      : 'bg-[#FFFDF9]/18 text-[#FFF8EE] ring-1 ring-white/30 hover:bg-[#FFFDF9]/28'
+                  }`}
+                >
+                  <MessageSquareText className="h-5 w-5" />
+                </button>
+                <span className="text-[12px] font-medium text-[#FFF4E8]/90 drop-shadow-[0_1px_4px_rgba(0,0,0,0.7)] whitespace-nowrap">
+                  自訂提問
+                </span>
+              </div>
             </div>
           </div>
         </div>
